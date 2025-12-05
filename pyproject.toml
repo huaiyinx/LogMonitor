@@ -1,0 +1,32 @@
+[project]
+name = "logmonitor"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "annotated-doc==0.0.4",
+    "annotated-types==0.7.0",
+    "anyio==4.12.0",
+    "certifi==2025.11.12",
+    "charset-normalizer==3.4.4",
+    "click==8.3.1",
+    "colorama==0.4.6",
+    "fastapi==0.122.0",
+    "h11==0.16.0",
+    "idna==3.11",
+    "jinja2==3.1.6",
+    "loguru==0.7.3",
+    "markupsafe==3.0.3",
+    "pydantic==2.12.5",
+    "pydantic-core==2.41.5",
+    "python-dotenv==1.2.1",
+    "requests==2.32.5",
+    "starlette==0.50.0",
+    "typing-extensions==4.15.0",
+    "typing-inspection==0.4.2",
+    "urllib3==2.5.0",
+    "uvicorn==0.38.0",
+    "websockets==15.0.1",
+    "win32-setctime==1.2.0",
+]
