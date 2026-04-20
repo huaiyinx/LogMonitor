@@ -4,14 +4,15 @@ import json
 import subprocess
 import time
 import re
+import logging
+from typing import Dict, List, Any
 from fastapi import FastAPI, WebSocket, Request, WebSocketDisconnect
 from fastapi.templating import Jinja2Templates
 from fastapi.responses import HTMLResponse
 import uvicorn
-import logging
 
-# 配置日志
-logging.basicConfig(level=logging.INFO)
+# === 配置日志 ===
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 logger = logging.getLogger("LogMonitor")
 
 app = FastAPI(title="Log Aggregator")
@@ -20,188 +21,163 @@ templates = Jinja2Templates(directory="templates")
 # === 配置区域 ===
 HOST = "0.0.0.0"
 PORT = 9999
-PM2_CONFIG_PATH = r"C:\nssmp\ecosystem.config.js"
 
-# === 自动发现逻辑 ===
-def discover_logs_from_pm2_config():
+# === 核心逻辑：获取 PM2 详细信息 (端口 + 日志 + 状态) ===
+async def get_pm2_data() -> Dict[str, Any]:
     """
-    解析 ecosystem.config.js 文件，自动生成日志监控列表
-    """
-    logs = {}
-    
-    # 1. 添加默认的 PM2 系统日志
-    pm2_log = os.path.expanduser(r"~/.pm2/pm2.log")
-    if os.path.exists(pm2_log):
-        logs["PM2 System Log"] = pm2_log
-
-    if not os.path.exists(PM2_CONFIG_PATH):
-        logger.warning(f"⚠️ 配置文件未找到: {PM2_CONFIG_PATH}")
-        return logs
-
-    try:
-        with open(PM2_CONFIG_PATH, 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        # 简单的 JS 解析逻辑 (假设格式比较标准)
-        # 我们通过 split('name:') 来粗略分割每个 app 的配置块
-        # 这种方法比正则表达式全匹配更健壮一些
-        apps_raw = content.split('name:')
-        
-        for chunk in apps_raw[1:]: # 跳过第一个分割前的部分
-            # 1. 提取 Name
-            name_match = re.search(r'^\s*["\'](.+?)["\']', chunk)
-            if not name_match: continue
-            app_name = name_match.group(1)
-
-            # 2. 提取 out_file (正常日志)
-            out_match = re.search(r'out_file:\s*["\'](.+?)["\']', chunk)
-            if out_match:
-                path = out_match.group(1).replace('\\\\', '\\') # 处理 JS 转义
-                logs[f"{app_name} (OUT)"] = path
-
-            # 3. 提取 error_file (错误日志)
-            err_match = re.search(r'error_file:\s*["\'](.+?)["\']', chunk)
-            if err_match:
-                path = err_match.group(1).replace('\\\\', '\\')
-                logs[f"{app_name} (ERR)"] = path
-                
-    except Exception as e:
-        logger.error(f"❌ 解析配置文件失败: {e}")
-
-    logger.info(f"✅ 已自动发现 {len(logs)} 个日志源")
-    return logs
-
-# 初始化日志列表 (启动时执行一次)
-LOG_SOURCES = discover_logs_from_pm2_config()
-
-
-def get_pm2_stats():
-    """
-    执行 pm2 jlist 命令获取 JSON 格式的进程状态，并尝试从启动参数中提取端口号
+    运行 pm2 jlist 获取所有进程的完整信息。
+    返回: {
+        "stats": [...用于前端表格...],
+        "logs":  { "name": "path", ...用于侧边栏... }
+    }
     """
     try:
-        # shell=True 在 Windows 上是必须的
-        result = subprocess.check_output("pm2 jlist", shell=True)
-        data = json.loads(result)
+        # 使用 asyncio 运行 subprocess，防止卡死主线程
+        loop = asyncio.get_running_loop()
+        # 注意: Windows 下必须 shell=True
+        output = await loop.run_in_executor(None, lambda: subprocess.check_output("pm2 jlist", shell=True))
+        processes = json.loads(output)
         
-        stats = []
+        stats_list = []
+        logs_dict = {}
+
         now = time.time() * 1000 # 毫秒
-        
-        for proc in data:
-            # 计算运行时间
-            pm2_env = proc.get("pm2_env", {})
-            uptime_ms = now - pm2_env.get("pm_uptime", now)
-            uptime_s = int(uptime_ms / 1000)
-            
-            # 格式化内存 (Bytes -> MB)
-            mem_bytes = proc.get("monit", {}).get("memory", 0)
-            mem_mb = f"{mem_bytes / 1024 / 1024:.1f} MB"
 
-            # === 核心：从 args 中提取端口 ===
-            # PM2 的 args 可能是列表也可能是字符串
+        # 添加 PM2 自身的日志 (如果存在)
+        pm2_log_path = os.path.expanduser("~/.pm2/pm2.log")
+        if os.path.exists(pm2_log_path):
+            logs_dict["PM2 System Log"] = pm2_log_path
+
+        for proc in processes:
+            pm2_env = proc.get("pm2_env", {})
+            name = proc.get("name")
+            
+            # --- 1. 智能提取端口 ---
+            # PM2 的 args 可能是数组，也可能是字符串
             args = pm2_env.get("args", [])
             args_str = " ".join(args) if isinstance(args, list) else str(args)
             
-            # 正则匹配 --port 1234 或 --port=1234
-            # 这里的正则兼容了 uvicorn 的常见写法
-            port_match = re.search(r"--port\s*=?\s*(\d+)", args_str)
+            # 兼容 uvicorn (--port) 和 streamlit (--server.port)
+            # 正则解释：匹配 --port 或 --server.port，后面允许有 = 号，然后捕获数字
+            port_match = re.search(r"(?:--port|--server\.port)\s*=?\s*(\d+)", args_str)
             port = port_match.group(1) if port_match else "-"
-            # ===============================
+
+            # --- 2. 自动获取日志路径 ---
+            # 直接从 PM2 获取真实路径，即使 ecosystem.js 里没写，这里也能拿到默认路径
+            out_log = pm2_env.get("pm_out_log_path")
+            err_log = pm2_env.get("pm_err_log_path")
+
+            if out_log and os.path.exists(out_log):
+                logs_dict[f"{name} (OUT)"] = out_log
+            if err_log and os.path.exists(err_log):
+                logs_dict[f"{name} (ERR)"] = err_log
+
+            # --- 3. 组装状态数据 ---
+            # 计算 uptime
+            uptime_ms = now - pm2_env.get("pm_uptime", now)
+            uptime_s = int(uptime_ms / 1000)
             
-            stats.append({
+            # 内存格式化
+            mem_bytes = proc.get("monit", {}).get("memory", 0)
+            mem_mb = f"{mem_bytes / 1024 / 1024:.1f} MB"
+
+            stats_list.append({
                 "id": proc.get("pm_id"),
-                "name": proc.get("name"),
-                "namespace": pm2_env.get("namespace", "default"),
-                "mode": pm2_env.get("exec_mode", "fork"),
-                "pid": proc.get("pid"),
-                "uptime": f"{uptime_s}s",
-                "restart": pm2_env.get("restart_time", 0),
+                "name": name,
                 "status": pm2_env.get("status"),
+                "pid": proc.get("pid"),
+                "uptime": uptime_s, # 前端负责格式化秒数
+                "restart": pm2_env.get("restart_time", 0),
                 "cpu": f"{proc.get('monit', {}).get('cpu', 0)}%",
                 "mem": mem_mb,
-                "user": pm2_env.get("username", "N/A"),
-                "port": port  # 新增端口字段
+                "port": port  # 修复后的端口
             })
-        return stats
+
+        return {"stats": stats_list, "logs": logs_dict}
+
     except Exception as e:
-        logger.error(f"PM2 Fetch Error: {e}")
-        return []
+        logger.error(f"获取 PM2 数据失败: {e}")
+        return {"stats": [], "logs": {}}
+
+
+# === 路由部分 ===
 
 @app.get("/", response_class=HTMLResponse)
 async def get_dashboard(request: Request):
-    # 每次刷新页面都重新加载一次配置，这样不用重启服务也能看到新加的项目
-    global LOG_SOURCES
-    LOG_SOURCES = discover_logs_from_pm2_config()
-    
+    # 页面加载时获取一次最新的日志列表
+    data = await get_pm2_data()
     return templates.TemplateResponse("dashboard.html", {
         "request": request, 
-        "log_sources": LOG_SOURCES
+        "log_sources": data["logs"] # 将自动发现的日志传给前端生成菜单
     })
 
 @app.get("/api/status")
 async def api_status():
-    """前端轮询这个接口获取最新 PM2 状态"""
-    return get_pm2_stats()
+    """前端轮询接口"""
+    data = await get_pm2_data()
+    return data["stats"] # 只返回表格需要的状态数据
 
+# === WebSocket 日志流 ===
 async def file_reader(file_path: str, websocket: WebSocket):
     if not os.path.exists(file_path):
-        await websocket.send_text(f"🔴 系统提示：找不到文件 -> {file_path}")
+        await websocket.send_text(f"🔴 系统提示：找不到日志文件 -> {file_path}")
         return
 
     try:
-        # errors="replace" 防止 Windows GBK/UTF-8 编码报错
+        # errors="replace" 防止 GBK/UTF-8 编码报错
+        # encoding="utf-8" 是默认假设，如果还是乱码，可以尝试改成 "gb18030"
         with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-            # 首次读取：只读最后 5000 字节，避免卡顿
+            # 首次读取：只读最后 10KB
             f.seek(0, 2)
             file_size = f.tell()
-            f.seek(max(file_size - 5000, 0))
+            f.seek(max(file_size - 10000, 0))
             
-            # 发送历史数据
             content = f.read()
             if content:
                 await websocket.send_text(content)
 
-            # 持续监听新增内容 (tail -f)
+            # 持续监听 (Tail -f 模式)
             while True:
                 line = f.readline()
                 if line:
                     await websocket.send_text(line)
                 else:
-                    await asyncio.sleep(0.1) # 没数据时休息
+                    # 检查文件是否被截断（比如日志轮转了）
+                    current_pos = f.tell()
+                    f.seek(0, 2)
+                    end_pos = f.tell()
+                    
+                    if end_pos < current_pos:
+                        # 文件变小了，说明被重置，从头读
+                        f.seek(0, 0)
+                        await websocket.send_text("\n--- 日志文件已轮转 ---\n")
+                    else:
+                        # 没新内容，回到原位休息
+                        f.seek(current_pos)
+                        await asyncio.sleep(0.1)
 
     except WebSocketDisconnect:
-        # 捕获断开连接异常，直接记录日志并退出，不要再 send_text
-        logger.info(f"客户端断开连接: {file_path}")
-        return 
-        
+        logger.info(f"客户端断开: {file_path}")
     except Exception as e:
-        # 对于其他真正的错误，尝试发送提示，但也要防止发送失败
-        logger.error(f"读取文件出错: {e}")
-        try:
-            await websocket.send_text(f"🔴 读取错误：{str(e)}")
-        except:
-            # 如果连报错都发不出去（比如连接已死），就直接忽略
-            pass
+        logger.error(f"读取异常: {e}")
 
 @app.websocket("/ws/{source_name}")
 async def websocket_endpoint(websocket: WebSocket, source_name: str):
     await websocket.accept()
     
-    # 再次确保列表是最新的
-    current_logs = discover_logs_from_pm2_config()
-    file_path = current_logs.get(source_name)
+    # 每次连接时都重新获取一次路径，确保准确
+    data = await get_pm2_data()
+    logs_map = data["logs"]
+    
+    file_path = logs_map.get(source_name)
     
     if not file_path:
-        await websocket.send_text(f"🔴 错误：找不到日志源 {source_name}")
+        await websocket.send_text(f"🔴 错误：找不到名为 {source_name} 的日志源")
         await websocket.close()
         return
 
-    try:
-        await file_reader(file_path, websocket)
-    except WebSocketDisconnect:
-        logger.info(f"WebSocket 连接断开: {source_name}")
-    except Exception as e:
-        logger.error(f"WebSocket 未知错误: {e}")
-        # 这里不需要再 close 了，因为异常冒泡通常意味着连接已经不稳定
+    await file_reader(file_path, websocket)
+
 if __name__ == "__main__":
+    # 使用 uvicorn 启动
     uvicorn.run(app, host=HOST, port=PORT)
